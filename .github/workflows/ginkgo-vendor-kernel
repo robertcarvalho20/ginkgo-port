@@ -1,0 +1,64 @@
+name: extrair-vendor-kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_id:
+        description: "ID do arquivo no Google Drive (HyperOS4_AxisGSI_ginkgo_willow.zip)"
+        default: "1zETh1vs-MbizeUNVwYNW3IJKLjW6jWhb"
+
+jobs:
+  extrair:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar espaço no runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip file
+          pip install gdown
+          git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg tools-mkbootimg
+
+      - name: Baixar o zip do Drive
+        run: |
+          gdown "${{ inputs.drive_id }}" -O gsi.zip
+          ls -lh gsi.zip
+          unzip -l gsi.zip
+
+      - name: Extrair só boot, dtbo, vbmeta e vendor
+        run: |
+          mkdir -p out
+          unzip -j gsi.zip \
+            'images/boot.img' 'images/dtbo.img' 'images/vbmeta.img' 'images/vendor.img.gz' \
+            -d out
+          rm gsi.zip
+          gunzip out/vendor.img.gz
+          file out/vendor.img out/boot.img
+          ls -lh out
+
+      - name: Desempacotar o boot (kernel, ramdisk, dtb)
+        run: |
+          python3 tools-mkbootimg/unpack_bootimg.py --boot_img out/boot.img --out out/boot-unpacked
+          ls -lh out/boot-unpacked
+          file out/boot-unpacked/kernel
+          zcat -f out/boot-unpacked/kernel | strings | grep -m1 "Linux version" || true
+
+      - name: Conferir o vendor
+        run: |
+          mkdir mnt
+          sudo mount -o loop,ro out/vendor.img mnt
+          grep -E 'ro.vendor.build.(fingerprint|version.sdk)' mnt/build.prop || true
+          cat mnt/etc/selinux/plat_sepolicy_vers.txt || true
+          cat mnt/etc/fstab.qcom || true
+          sudo umount mnt
+
+      - name: Publicar o resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ginkgo-vendor-kernel
+          path: out/
+          compression-level: 6
