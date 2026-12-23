@@ -157,7 +157,7 @@ jobs:
               log('plat_sepolicy_vers: AOSP=%s MIUI=%s' % (va, vm))
 
               # ---- 1) arquivos a adicionar (com dependencias) ----
-              adicionar, conflitos, seen = [], [], set()
+              adicionar, conflitos, seen, plataforma = [], [], set(), set()
               for b in escolhidos:
                   for rel in BLOCOS[b]['add']:
                       if not os.path.lexists(os.path.join(A, rel)):
@@ -167,6 +167,8 @@ jobs:
 
               def needed(p):
                   return re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', run('readelf', '-d', p))
+
+              HAL_LIB = re.compile(r'^(android\.(hardware|hidl|frameworks|system)\.|vendor\.|pixel-|libperfmgr|libpower\.)')
 
               def resolve(rel):
                   p = os.path.join(A, rel)
@@ -181,6 +183,10 @@ jobs:
                       a, m = os.path.join(A, r), os.path.join(M, r)
                       if not os.path.lexists(a):
                           continue  # lib do sistema
+                      if not HAL_LIB.match(lib):
+                          if not os.path.lexists(m):
+                              plataforma.add(r)
+                          continue  # lib da plataforma: nao copiar, senao troca a versao usada pelos HALs do MIUI
                       if not os.path.lexists(m):
                           adicionar.append(r); resolve(r)
                       elif sha(a) != sha(m):
@@ -201,6 +207,8 @@ jobs:
                   existia = os.path.lexists(os.path.join(S, rel))
                   subprocess.run(['cp', '-a', '--parents', rel, os.path.abspath(S)], cwd=A, check=True)
                   log('%s: %s' % ('SUBSTITUIDO' if existia else 'adicionado', rel))
+              for p in sorted(plataforma):
+                  log('PLATAFORMA (nao copiada, o binario vai usar a do sistema): ' + p)
               for c in conflitos:
                   log('CONFLITO (lib existe nos dois e e diferente; mantive a do MIUI): ' + c)
 
@@ -245,7 +253,19 @@ jobs:
                       log('rotulo %s -> %s' % (rel, lab or '(sem rotulo)'))
                       if t.endswith('_exec'):
                           execs.add(t); doms.add(t[:-5])
-              nomes = execs | doms
+              props = set()
+              for rel in adicionar:
+                  if rel.endswith('.rc'):
+                      txt = '\n'.join(lerlinhas(os.path.join(A, rel)))
+                      props |= set(re.findall(r'(?:setprop|property:)\s*([A-Za-z0-9_.]+)', txt))
+              tipos_prop = set()
+              for l in lerlinhas(A + '/etc/selinux/vendor_property_contexts'):
+                  p = l.split()
+                  if len(p) >= 2 and not l.startswith('#') and any(x.startswith(p[0]) or p[0].startswith(x) for x in props):
+                      if p[-1].count(':') >= 2:
+                          tipos_prop.add(p[-1].split(':')[2])
+              nomes = execs | doms | tipos_prop
+              log('tipos de propriedade ligados aos .rc: ' + (', '.join(sorted(tipos_prop)) or '(nenhum)'))
 
               sel = [l for l in acil if l.strip() and (set(TOK.findall(l)) & nomes)]
               sel = [conv(l.strip()) for l in sel]
@@ -328,11 +348,6 @@ jobs:
               anexar('vendor_service_contexts', lambda l: any(k in l for k in svc))
               anexar('vendor_hwservice_contexts', lambda l: any(k in l for k in hws))
 
-              props = set()
-              for rel in adicionar:
-                  if rel.endswith('.rc'):
-                      txt = '\n'.join(lerlinhas(os.path.join(A, rel)))
-                      props |= set(re.findall(r'(?:setprop|property:)\s*([A-Za-z0-9_.]+)', txt))
               anexar('vendor_property_contexts',
                      lambda l: any(p.startswith(l.split()[0]) or l.split()[0].startswith(p) for p in props))
 
@@ -355,6 +370,7 @@ jobs:
 
       - name: Gerar a imagem e o zip do OrangeFox
         run: |
+          sudo chown -R "$USER" relatorios
           SIZE=$(stat -c %s w/miui/vendor.img)
           UUID=$(sudo blkid -s UUID -o value w/miui/vendor.img)
           USADO=$(sudo du -sb stage | cut -f1)
@@ -368,7 +384,9 @@ jobs:
           # conferir rotulos SELinux preservados
           mkdir -p chk && sudo mount -o loop,ro novo/vendor.img chk
           for f in bin/hw/*light-service* bin/hw/*health-service* bin/hw/*thermal-service* bin/hw/*usb* bin/hw/*power-service*; do
-            [ -e "chk/$f" ] && echo "$f $(sudo getfattr -n security.selinux --only-values -h chk/$f 2>/dev/null)" | tee -a relatorios/montagem.txt
+            if [ -e "chk/$f" ]; then
+              echo "$f $(sudo getfattr -n security.selinux --only-values -h chk/$f 2>/dev/null)" | tee -a relatorios/montagem.txt
+            fi
           done
           sudo umount chk
           # zip flashavel
