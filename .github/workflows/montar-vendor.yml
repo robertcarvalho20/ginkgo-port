@@ -1,0 +1,421 @@
+name: Montar vendor MIUI com blocos do AOSP
+
+on:
+  workflow_dispatch:
+    inputs:
+      blocos:
+        description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power)"
+        required: true
+        default: "lights,health"
+
+jobs:
+  montar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar espaco em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache
+          df -h /
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq brotli erofs-utils e2fsprogs rsync binutils zip attr
+          pip install -U gdown
+          curl -sL https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py -o sdat2img.py
+
+      - name: Extrair os dois vendors
+        env:
+          ID_AOSP: ${{ secrets.ROM_AOSP_ID }}
+          ID_MIUI: ${{ secrets.ROM_MIUI_ID }}
+        run: |
+          mkdir -p w mnt relatorios
+          extrair() {
+            n=$1; id=$2
+            gdown "https://drive.google.com/uc?id=$id" -O rom-$n.zip
+            mkdir -p w/$n mnt/$n
+            unzip -o rom-$n.zip vendor.new.dat.br vendor.transfer.list -d w/$n
+            rm -f rom-$n.zip
+            brotli -d w/$n/vendor.new.dat.br -o w/$n/vendor.new.dat
+            rm -f w/$n/vendor.new.dat.br
+            python3 sdat2img.py w/$n/vendor.transfer.list w/$n/vendor.new.dat w/$n/vendor.img
+            rm -f w/$n/vendor.new.dat
+            file w/$n/vendor.img
+            sudo mount -o loop,ro w/$n/vendor.img mnt/$n
+          }
+          extrair aosp "$ID_AOSP"
+          extrair miui "$ID_MIUI"
+
+      - name: Montar o vendor novo
+        env:
+          BLOCOS: ${{ inputs.blocos }}
+        run: |
+          case "$BLOCOS" in *[!a-z,]*) echo "blocos invalidos"; exit 1;; esac
+          mkdir -p stage novo relatorios
+          sudo rsync -aAX --exclude=/lost+found mnt/miui/ stage/
+          cat > montar_vendor.py <<'PYEOF'
+          #!/usr/bin/env python3
+          # Monta o vendor "MIUI + blocos do AOSP". Rodar como root, na raiz do trabalho:
+          #   mnt/aosp  = vendor AOSP montado   mnt/miui = vendor MIUI montado   stage = copia do MIUI
+          import os, re, sys, subprocess, hashlib
+
+          A, M, S = 'mnt/aosp', 'mnt/miui', 'stage'
+          SAIDA = 'relatorios/montagem.txt'
+
+          BLOCOS = {
+              'lights': dict(
+                  add=['bin/hw/android.hardware.light-service.lineage',
+                       'etc/init/android.hardware.light-service.lineage.rc',
+                       'etc/vintf/manifest/android.hardware.light-service.lineage.xml'],
+                  remove=['bin/hw/android.hardware.lights-service.qti',
+                          'etc/init/android.hardware.lights-qti.rc',
+                          'etc/vintf/manifest/android.hardware.lights-qti.xml'],
+                  svc=['android.hardware.light.ILights'], hwsvc=[]),
+              'health': dict(
+                  add=['bin/hw/android.hardware.health-service.qti',
+                       'etc/init/android.hardware.health-service.qti.rc',
+                       'etc/vintf/manifest/android.hardware.health-service.qti.xml'],
+                  remove=['bin/hw/android.hardware.health@2.1-service',
+                          'etc/init/android.hardware.health@2.1-service.rc',
+                          'etc/vintf/manifest/android.hardware.health@2.1.xml'],
+                  svc=['android.hardware.health.IHealth'], hwsvc=[]),
+              'thermal': dict(
+                  add=['bin/hw/android.hardware.thermal-service.qti',
+                       'etc/init/android.hardware.thermal-service.qti.rc',
+                       'etc/vintf/manifest/android.hardware.thermal-service.qti.xml'],
+                  remove=[],
+                  svc=['android.hardware.thermal.IThermal'], hwsvc=[]),
+              'usb': dict(
+                  add=['bin/hw/android.hardware.usb@1.3-service.dual_role_usb',
+                       'etc/init/android.hardware.usb@1.3-service.dual_role_usb.rc',
+                       'etc/vintf/manifest/android.hardware.usb@1.3-service.dual_role_usb.xml',
+                       'bin/hw/android.hardware.usb.gadget-service.qti',
+                       'etc/init/android.hardware.usb.gadget-service.qti.rc',
+                       'etc/vintf/manifest/android.hardware.usb.gadget-service.qti.xml',
+                       'etc/usb_compositions.conf'],
+                  remove=['bin/hw/android.hardware.usb@1.0-service',
+                          'etc/init/android.hardware.usb@1.0-service.rc',
+                          'etc/vintf/manifest/android.hardware.usb@1.0-service.xml'],
+                  svc=['android.hardware.usb.gadget.IUsbGadget'],
+                  hwsvc=['android.hardware.usb@1.3::IUsb', 'android.hardware.usb.gadget@1.1::IUsbGadget']),
+              'power': dict(
+                  add=['bin/hw/android.hardware.power-service.lineage-libperfmgr',
+                       'etc/init/android.hardware.power-service.lineage-libperfmgr.rc',
+                       'etc/vintf/manifest/android.hardware.power-service.lineage.xml',
+                       'etc/powerhint.json'],
+                  remove=['bin/hw/android.hardware.power-service',
+                          'etc/init/android.hardware.power-service.rc',
+                          'etc/vintf/manifest/power.xml'],
+                  svc=['android.hardware.power.IPower'], hwsvc=[]),
+          }
+
+          rep = []
+          def log(s):
+              print(s); rep.append(s)
+
+          def run(*a):
+              r = subprocess.run(a, capture_output=True, text=True)
+              return r.stdout
+
+          def label(p):
+              try:
+                  return os.getxattr(p, 'security.selinux', follow_symlinks=False).decode().strip('\0\n ')
+              except Exception:
+                  return ''
+
+          def sha(p):
+              try:
+                  h = hashlib.sha256()
+                  with open(p, 'rb') as f:
+                      for b in iter(lambda: f.read(1 << 20), b''):
+                          h.update(b)
+                  return h.hexdigest()
+              except Exception:
+                  return None
+
+          def lerlinhas(p):
+              try:
+                  return open(p, errors='ignore').read().split('\n')
+              except Exception:
+                  return []
+
+          TOK = re.compile(r"[A-Za-z0-9_.\-@:/*+]+")
+
+          def main():
+              escolhidos = [b.strip() for b in sys.argv[1].split(',') if b.strip()]
+              for b in escolhidos:
+                  if b not in BLOCOS:
+                      sys.exit('bloco desconhecido: %s (validos: %s)' % (b, ', '.join(BLOCOS)))
+              if not escolhidos:
+                  sys.exit('nenhum bloco escolhido')
+              log('Blocos: ' + ', '.join(escolhidos))
+
+              # ---- versoes de sepolicy (sufixo dos tipos publicos) ----
+              va = ''.join(lerlinhas(A + '/etc/selinux/plat_sepolicy_vers.txt')).strip()
+              vm = ''.join(lerlinhas(M + '/etc/selinux/plat_sepolicy_vers.txt')).strip()
+              sa, sm = '_' + va.replace('.', '_'), '_' + vm.replace('.', '_')
+              log('plat_sepolicy_vers: AOSP=%s MIUI=%s' % (va, vm))
+
+              # ---- 1) arquivos a adicionar (com dependencias) ----
+              adicionar, conflitos, seen = [], [], set()
+              for b in escolhidos:
+                  for rel in BLOCOS[b]['add']:
+                      if not os.path.lexists(os.path.join(A, rel)):
+                          log('AVISO: nao existe no AOSP: ' + rel); continue
+                      if rel not in adicionar:
+                          adicionar.append(rel)
+
+              def needed(p):
+                  return re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', run('readelf', '-d', p))
+
+              def resolve(rel):
+                  p = os.path.join(A, rel)
+                  if not rel.startswith(('bin/', 'lib/', 'lib64/')) or os.path.islink(p) or not os.path.isfile(p):
+                      return
+                  d = 'lib64' if 'ELF64' in run('readelf', '-h', p) else 'lib'
+                  for lib in needed(p):
+                      r = '%s/%s' % (d, lib)
+                      if r in seen:
+                          continue
+                      seen.add(r)
+                      a, m = os.path.join(A, r), os.path.join(M, r)
+                      if not os.path.lexists(a):
+                          continue  # lib do sistema
+                      if not os.path.lexists(m):
+                          adicionar.append(r); resolve(r)
+                      elif sha(a) != sha(m):
+                          conflitos.append(r)
+
+              for rel in list(adicionar):
+                  resolve(rel)
+
+              # ---- 2) remover o equivalente do MIUI e copiar ----
+              for b in escolhidos:
+                  for rel in BLOCOS[b]['remove']:
+                      p = os.path.join(S, rel)
+                      if os.path.lexists(p):
+                          os.remove(p); log('removido (MIUI): ' + rel)
+                      else:
+                          log('AVISO: nao achei para remover: ' + rel)
+              for rel in adicionar:
+                  existia = os.path.lexists(os.path.join(S, rel))
+                  subprocess.run(['cp', '-a', '--parents', rel, os.path.abspath(S)], cwd=A, check=True)
+                  log('%s: %s' % ('SUBSTITUIDO' if existia else 'adicionado', rel))
+              for c in conflitos:
+                  log('CONFLITO (lib existe nos dois e e diferente; mantive a do MIUI): ' + c)
+
+              # ---- 3) sepolicy ----
+              acil = lerlinhas(A + '/etc/selinux/vendor_sepolicy.cil')
+              mcil = lerlinhas(S + '/etc/selinux/vendor_sepolicy.cil')
+              mtexto = '\n'.join(mcil + lerlinhas(S + '/etc/selinux/plat_pub_versioned.cil'))
+              mtok = set(TOK.findall(mtexto))
+              mlinhas = set(l.strip() for l in mcil)
+
+              def conv(ln):
+                  def r(m):
+                      t = m.group(0)
+                      if sa != sm and t.endswith(sa) and (t[:-len(sa)] + sm) in mtok:
+                          return t[:-len(sa)] + sm
+                      return t
+                  return TOK.sub(r, ln)
+
+              fc = []
+              for l in lerlinhas(A + '/etc/selinux/vendor_file_contexts'):
+                  p = l.split()
+                  if len(p) >= 2 and not l.startswith('#'):
+                      fc.append((p[0], p[-1]))
+
+              def rotulo(rel):
+                  lab = label(os.path.join(A, rel))
+                  if lab:
+                      return lab
+                  for pad, lb in fc:
+                      try:
+                          if re.fullmatch(pad, '/vendor/' + rel):
+                              return lb
+                      except re.error:
+                          pass
+                  return ''
+
+              execs, doms = set(), set()
+              for rel in adicionar:
+                  if rel.startswith('bin/'):
+                      lab = rotulo(rel)
+                      t = lab.split(':')[2] if lab.count(':') >= 2 else ''
+                      log('rotulo %s -> %s' % (rel, lab or '(sem rotulo)'))
+                      if t.endswith('_exec'):
+                          execs.add(t); doms.add(t[:-5])
+              nomes = execs | doms
+
+              sel = [l for l in acil if l.strip() and (set(TOK.findall(l)) & nomes)]
+              sel = [conv(l.strip()) for l in sel]
+              novos_tipos = set()
+              for l in sel:
+                  m = re.match(r'^\(type (\S+)\)$', l)
+                  if m and m.group(1) not in mtok:
+                      novos_tipos.add(m.group(1))
+
+              adecl = set()
+              for l in acil:
+                  m = re.match(r'^\(type (\S+)\)$', l.strip())
+                  if m:
+                      adecl.add(m.group(1))
+
+              attr_idx = {}
+              for i, l in enumerate(mcil):
+                  m = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', l.strip())
+                  if m:
+                      attr_idx[m.group(1)] = i
+
+              add_cil, pulados, mesclados = [], [], 0
+              for l in sel:
+                  if l in mlinhas:
+                      continue
+                  m = re.match(r'^\((type|typeattribute|roletype object_r) (\S+)\)$', l)
+                  if m and m.group(2) in mtok:
+                      continue
+                  m = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', l)
+                  if m and m.group(1) in attr_idx:
+                      i = attr_idx[m.group(1)]
+                      mm = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', mcil[i].strip())
+                      atuais = mm.group(2).split()
+                      novos = [x for x in m.group(2).split() if x not in atuais]
+                      unk = [x for x in novos if x not in mtok and x not in novos_tipos]
+                      if unk:
+                          pulados.append((l, unk)); continue
+                      if novos:
+                          mcil[i] = '(typeattributeset %s (%s))' % (m.group(1), ' '.join(atuais + novos))
+                          mesclados += 1
+                      continue
+                  unk = [t for t in TOK.findall(l) if t not in mtok and t not in novos_tipos]
+                  if unk:
+                      pulados.append((l, unk)); continue
+                  if l.count('(') != l.count(')'):
+                      pulados.append((l, ['parenteses'])); continue
+                  add_cil.append(l)
+
+              saida_cil = '\n'.join(mcil).rstrip('\n') + '\n; ---- adicionado do vendor AOSP (%s) ----\n' % ','.join(escolhidos)
+              saida_cil += '\n'.join(add_cil) + '\n'
+              open(S + '/etc/selinux/vendor_sepolicy.cil', 'w').write(saida_cil)
+              log('sepolicy: %d regras novas, %d atributos mesclados, %d regras puladas (tipo ausente no MIUI)' %
+                  (len(add_cil), mesclados, len(pulados)))
+
+              # contextos (arquivos, servicos, hwservices, propriedades)
+              def anexar(nome, escolher):
+                  pa, ps = A + '/etc/selinux/' + nome, S + '/etc/selinux/' + nome
+                  if not os.path.exists(ps) and not os.path.exists(pa):
+                      return
+                  atual = lerlinhas(ps)
+                  primeiros = set((l.split() or [''])[0] for l in atual)
+                  novos = []
+                  for l in lerlinhas(pa):
+                      if not l.strip() or l.startswith('#'):
+                          continue
+                      if (l.split()[0] in primeiros) or not escolher(l):
+                          continue
+                      t = l.split()[-1].split(':')[2] if l.split()[-1].count(':') >= 2 else ''
+                      if t and t in adecl and t not in mtok and t not in novos_tipos:
+                          log('contexto pulado (tipo ausente: %s) em %s: %s' % (t, nome, l.strip())); continue
+                      novos.append(l.strip())
+                  if novos:
+                      open(ps, 'w').write('\n'.join(atual).rstrip('\n') + '\n# ---- do AOSP ----\n' + '\n'.join(novos) + '\n')
+                      log('%s: +%d linhas' % (nome, len(novos)))
+
+              bases = [os.path.basename(r) for r in adicionar if r.startswith('bin/')]
+              anexar('vendor_file_contexts', lambda l: any(b.replace('.', r'\.') in l for b in bases))
+              svc = sum((BLOCOS[b]['svc'] for b in escolhidos), [])
+              hws = sum((BLOCOS[b]['hwsvc'] for b in escolhidos), [])
+              anexar('vendor_service_contexts', lambda l: any(k in l for k in svc))
+              anexar('vendor_hwservice_contexts', lambda l: any(k in l for k in hws))
+
+              props = set()
+              for rel in adicionar:
+                  if rel.endswith('.rc'):
+                      txt = '\n'.join(lerlinhas(os.path.join(A, rel)))
+                      props |= set(re.findall(r'(?:setprop|property:)\s*([A-Za-z0-9_.]+)', txt))
+              anexar('vendor_property_contexts',
+                     lambda l: any(p.startswith(l.split()[0]) or l.split()[0].startswith(p) for p in props))
+
+              # sem o precompiled, o init compila a sepolicy no boot e usa o cil novo
+              for f in os.listdir(S + '/etc/selinux'):
+                  if f.startswith('precompiled_sepolicy'):
+                      os.remove(os.path.join(S, 'etc/selinux', f)); log('removido: etc/selinux/' + f)
+
+              # ---- relatorio ----
+              with open(SAIDA, 'w') as f:
+                  f.write('\n'.join(rep) + '\n\n== REGRAS PULADAS (tokens ausentes no MIUI) ==\n')
+                  for l, u in pulados:
+                      f.write('%s\n   faltando: %s\n' % (l, ' '.join(u)))
+                  f.write('\n== REGRAS ADICIONADAS ==\n' + '\n'.join(add_cil) + '\n')
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+          sudo python3 montar_vendor.py "$BLOCOS"
+
+      - name: Gerar a imagem e o zip do OrangeFox
+        run: |
+          SIZE=$(stat -c %s w/miui/vendor.img)
+          UUID=$(sudo blkid -s UUID -o value w/miui/vendor.img)
+          USADO=$(sudo du -sb stage | cut -f1)
+          echo "tamanho da particao/imagem: $SIZE  conteudo novo: $USADO"
+          truncate -s $SIZE novo/vendor.img
+          sudo mke2fs -q -t ext4 -b 4096 -m 0 -L vendor -U "$UUID" \
+            -O ^has_journal,^orphan_file,^metadata_csum_seed \
+            -E lazy_itable_init=0 -d stage novo/vendor.img
+          sudo e2fsck -fn novo/vendor.img | tee -a relatorios/montagem.txt
+          sudo dumpe2fs -h novo/vendor.img 2>/dev/null | grep -iE 'features|block count|volume name' | tee -a relatorios/montagem.txt
+          # conferir rotulos SELinux preservados
+          mkdir -p chk && sudo mount -o loop,ro novo/vendor.img chk
+          for f in bin/hw/*light-service* bin/hw/*health-service* bin/hw/*thermal-service* bin/hw/*usb* bin/hw/*power-service*; do
+            [ -e "chk/$f" ] && echo "$f $(sudo getfattr -n security.selinux --only-values -h chk/$f 2>/dev/null)" | tee -a relatorios/montagem.txt
+          done
+          sudo umount chk
+          # zip flashavel
+          mkdir -p zipdir/META-INF/com/google/android
+          cp novo/vendor.img zipdir/vendor.img
+          echo -n "$SIZE" > zipdir/vendor.size
+          echo "#MAGIC" > zipdir/META-INF/com/google/android/updater-script
+          cat > zipdir/META-INF/com/google/android/update-binary <<'UBEOF'
+          #!/sbin/sh
+          OUTFD=/proc/self/fd/$2
+          ZIPFILE="$3"
+          ui_print() { echo "ui_print $1" > "$OUTFD"; echo "ui_print" > "$OUTFD"; }
+          ui_print "Vendor MIUI + blocos do AOSP (ginkgo)"
+          PART=/dev/block/bootdevice/by-name/vendor
+          [ -e "$PART" ] || PART=$(ls /dev/block/platform/*/by-name/vendor 2>/dev/null | head -n 1)
+          if [ ! -e "$PART" ]; then ui_print "ERRO: particao vendor nao encontrada"; exit 1; fi
+          ISZ=$(unzip -p "$ZIPFILE" vendor.size | tr -d '\r\n ')
+          PSZ=$(blockdev --getsize64 "$PART")
+          ui_print "imagem: $ISZ bytes / particao: $PSZ bytes"
+          if [ "$ISZ" -gt "$PSZ" ]; then ui_print "ERRO: imagem maior que a particao"; exit 1; fi
+          umount /vendor 2>/dev/null
+          umount /system_root/vendor 2>/dev/null
+          ui_print "Gravando vendor..."
+          unzip -p "$ZIPFILE" vendor.img | dd of="$PART" bs=4M
+          sync
+          ui_print "Pronto. Reinicie o sistema."
+          exit 0
+          UBEOF
+          chmod 755 zipdir/META-INF/com/google/android/update-binary
+          NOME="vendor-miui-aosp-$(echo "${{ inputs.blocos }}" | tr ',' '-').zip"
+          (cd zipdir && zip -r -9 -q "../$NOME" .)
+          ls -lh "$NOME"
+          echo "ZIPNOME=$NOME" >> "$GITHUB_ENV"
+
+      - name: Desmontar
+        if: always()
+        run: |
+          sudo umount chk 2>/dev/null || true
+          sudo umount mnt/aosp 2>/dev/null || true
+          sudo umount mnt/miui 2>/dev/null || true
+
+      - name: Enviar resultado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-montado
+          path: |
+            vendor-miui-aosp-*.zip
+            relatorios/
+          compression-level: 0
