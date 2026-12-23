@@ -1,0 +1,42 @@
+name: Listar conteudo das ROMs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  listar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar espaco em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache
+          df -h /
+
+      - name: Instalar gdown
+        run: pip install -U gdown
+
+      - name: Baixar ROM AOSP
+        run: |
+          gdown "https://drive.google.com/uc?id=${{ secrets.ROM_AOSP_ID }}" -O rom-aosp.zip
+          ls -lh rom-aosp.zip
+
+      - name: Baixar ROM MIUI
+        run: |
+          gdown "https://drive.google.com/uc?id=${{ secrets.ROM_MIUI_ID }}" -O rom-miui.zip
+          ls -lh rom-miui.zip
+
+      - name: Listar conteudo
+        run: |
+          mkdir -p relatorios
+          for r in aosp miui; do
+            echo "== rom-$r.zip ==" > relatorios/conteudo-$r.txt
+            file rom-$r.zip >> relatorios/conteudo-$r.txt
+            unzip -l rom-$r.zip >> relatorios/conteudo-$r.txt 2>&1 || true
+          done
+          cat relatorios/*.txt
+
+      - name: Enviar relatorios
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios
+          path: relatorios/
