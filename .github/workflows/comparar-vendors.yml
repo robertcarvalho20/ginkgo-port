@@ -1,0 +1,113 @@
+name: Comparar vendors AOSP x MIUI
+
+on:
+  workflow_dispatch:
+
+jobs:
+  comparar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar espaco em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache
+          df -h /
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq brotli erofs-utils
+          pip install -U gdown
+          curl -sL https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py -o sdat2img.py
+
+      - name: Extrair os dois vendors
+        env:
+          ID_AOSP: ${{ secrets.ROM_AOSP_ID }}
+          ID_MIUI: ${{ secrets.ROM_MIUI_ID }}
+        run: |
+          mkdir -p w mnt relatorios
+          extrair() {
+            n=$1; id=$2
+            gdown "https://drive.google.com/uc?id=$id" -O rom-$n.zip
+            mkdir -p w/$n mnt/$n
+            unzip -o rom-$n.zip vendor.new.dat.br vendor.transfer.list -d w/$n
+            rm -f rom-$n.zip
+            brotli -d w/$n/vendor.new.dat.br -o w/$n/vendor.new.dat
+            rm -f w/$n/vendor.new.dat.br
+            python3 sdat2img.py w/$n/vendor.transfer.list w/$n/vendor.new.dat w/$n/vendor.img
+            rm -f w/$n/vendor.new.dat
+            file w/$n/vendor.img | tee relatorios/00-tipo-$n.txt
+            if file w/$n/vendor.img | grep -qi erofs; then
+              sudo fsck.erofs --extract=mnt/$n w/$n/vendor.img
+            else
+              sudo mount -o loop,ro w/$n/vendor.img mnt/$n
+            fi
+            sudo ls mnt/$n | head -50
+            df -h /
+          }
+          extrair aosp "$ID_AOSP"
+          extrair miui "$ID_MIUI"
+
+      - name: Gerar relatorios
+        run: |
+          cd mnt
+          R=../relatorios
+
+          for n in aosp miui; do
+            (cd $n && sudo find . \( -type f -o -type l \) | sort) > /tmp/lista-$n.txt
+            (cd $n && sudo find . -type f -exec sha256sum {} + | awk '{h=$1; $1=""; sub(/^ /,""); print $0 "\t" h}' | sort) > /tmp/hash-$n.txt
+            sudo du -sh $n/* 2>/dev/null | sort -h > $R/01-tamanho-pastas-$n.txt
+          done
+
+          comm -23 /tmp/lista-aosp.txt /tmp/lista-miui.txt > $R/02-so-no-aosp.txt
+          comm -13 /tmp/lista-aosp.txt /tmp/lista-miui.txt > $R/03-so-no-miui.txt
+          join -t $'\t' /tmp/hash-aosp.txt /tmp/hash-miui.txt | awk -F'\t' '$2!=$3 {print $1}' > $R/04-diferentes.txt
+          join -t $'\t' /tmp/hash-aosp.txt /tmp/hash-miui.txt | awk -F'\t' '$2==$3 {print $1}' > $R/05-identicos.txt
+
+          {
+            echo "arquivos no AOSP:  $(wc -l < /tmp/lista-aosp.txt)"
+            echo "arquivos no MIUI:  $(wc -l < /tmp/lista-miui.txt)"
+            echo "so no AOSP:        $(wc -l < $R/02-so-no-aosp.txt)"
+            echo "so no MIUI:        $(wc -l < $R/03-so-no-miui.txt)"
+            echo "iguais:            $(wc -l < $R/05-identicos.txt)"
+            echo "diferentes:        $(wc -l < $R/04-diferentes.txt)"
+          } | tee $R/06-resumo.txt
+
+          # propriedades
+          sudo diff -u aosp/build.prop miui/build.prop > $R/10-diff-build-prop.txt || true
+
+          # HALs e bibliotecas
+          for n in aosp miui; do
+            { echo "## lib64/hw"; sudo ls -l $n/lib64/hw 2>/dev/null
+              echo "## lib/hw";   sudo ls -l $n/lib/hw 2>/dev/null
+              echo "## bin/hw";   sudo ls -l $n/bin/hw 2>/dev/null; } > $R/20-hals-$n.txt
+          done
+
+          # init, vintf, fstab, selinux
+          for n in aosp miui; do
+            sudo ls -l $n/etc/init 2>/dev/null > $R/30-init-$n.txt
+            sudo find $n/etc/vintf -type f 2>/dev/null | sort > $R/31-vintf-arquivos-$n.txt
+            sudo ls -l $n/etc/fstab* $n/etc/selinux 2>/dev/null > $R/32-fstab-selinux-$n.txt
+          done
+          sudo diff -ru aosp/etc/init miui/etc/init 2>&1 | head -n 4000 > $R/33-diff-init.txt || true
+          sudo diff -u aosp/etc/vintf/manifest.xml miui/etc/vintf/manifest.xml 2>&1 | head -n 3000 > $R/34-diff-vintf-manifest.txt || true
+          sudo diff -ru aosp/etc/selinux miui/etc/selinux 2>&1 | head -n 500 > $R/35-diff-selinux-arquivos.txt || true
+
+          # firmware e blobs
+          for n in aosp miui; do
+            sudo ls -l $n/firmware $n/firmware_mnt 2>/dev/null > $R/40-firmware-$n.txt
+          done
+
+          ls -la $R
+
+      - name: Desmontar
+        if: always()
+        run: |
+          sudo umount mnt/aosp 2>/dev/null || true
+          sudo umount mnt/miui 2>/dev/null || true
+
+      - name: Enviar relatorios
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-vendors
+          path: relatorios/
