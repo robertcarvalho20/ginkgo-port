@@ -7,6 +7,10 @@ on:
         description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power)"
         required: true
         default: "lights,health"
+      tamanho_mb:
+        description: "Tamanho da imagem em MB (deixe vazio para calcular sozinho: conteudo + 25%)"
+        required: false
+        default: ""
 
 jobs:
   montar:
@@ -295,17 +299,26 @@ jobs:
                   if m and m.group(2) in mtok:
                       continue
                   m = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', l)
-                  if m and m.group(1) in attr_idx:
-                      i = attr_idx[m.group(1)]
-                      mm = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', mcil[i].strip())
-                      atuais = mm.group(2).split()
-                      novos = [x for x in m.group(2).split() if x not in atuais]
-                      unk = [x for x in novos if x not in mtok and x not in novos_tipos]
-                      if unk:
-                          pulados.append((l, unk)); continue
-                      if novos:
-                          mcil[i] = '(typeattributeset %s (%s))' % (m.group(1), ' '.join(atuais + novos))
-                          mesclados += 1
+                  if m:
+                      # linha gigante de atributo: so interessam os membros que sao nossos (dominios, tipos _exec, tipos novos)
+                      attr = m.group(1)
+                      meus = [x for x in m.group(2).split() if x in nomes or x in novos_tipos]
+                      if not meus:
+                          continue
+                      if attr not in mtok:
+                          pulados.append((l[:120] + ' ...', [attr + ' (atributo ausente no MIUI)'])); continue
+                      if attr in attr_idx:
+                          i = attr_idx[attr]
+                          mm = re.match(r'^\(typeattributeset (\S+) \(([^()]*)\)\)\s*$', mcil[i].strip())
+                          atuais = mm.group(2).split()
+                          novos = [x for x in meus if x not in atuais]
+                          if novos:
+                              mcil[i] = '(typeattributeset %s (%s))' % (attr, ' '.join(atuais + novos))
+                              mesclados += 1
+                      else:
+                          nova = '(typeattributeset %s (%s))' % (attr, ' '.join(meus))
+                          if nova not in mlinhas:
+                              add_cil.append(nova)
                       continue
                   unk = [t for t in TOK.findall(l) if t not in mtok and t not in novos_tipos]
                   if unk:
@@ -369,12 +382,21 @@ jobs:
           sudo python3 montar_vendor.py "$BLOCOS"
 
       - name: Gerar a imagem e o zip do OrangeFox
+        env:
+          TAMANHO_MB: ${{ inputs.tamanho_mb }}
         run: |
+          case "$TAMANHO_MB" in *[!0-9]*) echo "tamanho_mb deve ter so numeros"; exit 1;; esac
           sudo chown -R "$USER" relatorios
-          SIZE=$(stat -c %s w/miui/vendor.img)
+          ORIG=$(stat -c %s w/miui/vendor.img)
           UUID=$(sudo blkid -s UUID -o value w/miui/vendor.img)
           USADO=$(sudo du -sb stage | cut -f1)
-          echo "tamanho da particao/imagem: $SIZE  conteudo novo: $USADO"
+          if [ -n "$TAMANHO_MB" ]; then
+            SIZE=$((TAMANHO_MB * 1024 * 1024))
+          else
+            SIZE=$(( (USADO * 125 / 100 + 4194303) / 4194304 * 4194304 ))
+          fi
+          if [ "$SIZE" -lt $((USADO * 105 / 100)) ]; then echo "tamanho pequeno demais para o conteudo"; exit 1; fi
+          echo "imagem original: $ORIG  conteudo novo: $USADO  imagem gerada: $SIZE" | tee -a relatorios/montagem.txt
           truncate -s $SIZE novo/vendor.img
           sudo mke2fs -q -t ext4 -b 4096 -m 0 -L vendor -U "$UUID" \
             -O ^has_journal,^orphan_file,^metadata_csum_seed \
@@ -406,7 +428,10 @@ jobs:
           ISZ=$(unzip -p "$ZIPFILE" vendor.size | tr -d '\r\n ')
           PSZ=$(blockdev --getsize64 "$PART")
           ui_print "imagem: $ISZ bytes / particao: $PSZ bytes"
-          if [ "$ISZ" -gt "$PSZ" ]; then ui_print "ERRO: imagem maior que a particao"; exit 1; fi
+          # compara em unidades de 1 milhao de bytes: o shell do recovery estoura em 32 bits (2147483648 vira negativo)
+          ISZ_M=${ISZ%??????}
+          PSZ_M=${PSZ%??????}
+          if [ "$ISZ_M" -gt "$PSZ_M" ]; then ui_print "ERRO: imagem maior que a particao"; exit 1; fi
           umount /vendor 2>/dev/null
           umount /system_root/vendor 2>/dev/null
           ui_print "Gravando vendor..."
