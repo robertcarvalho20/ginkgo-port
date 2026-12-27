@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       blocos:
-        description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power) ou nenhum"
+        description: "Conjuntos separados por ESPACO; dentro do conjunto, blocos separados por virgula (lights health thermal usb power). Ex.: thermal power health usb. Use nenhum para so reempacotar o MIUI"
         required: true
-        default: "lights,health,thermal,usb,power"
+        default: "thermal power health usb"
       tamanho_mb:
         description: "Tamanho da imagem em MB (deixe vazio para calcular sozinho: conteudo + 25%)"
         required: false
@@ -89,13 +89,9 @@ jobs:
           ls sys-sel
           ls sys-sel/system | head -30
 
-      - name: Montar o vendor novo
-        env:
-          BLOCOS: ${{ inputs.blocos }}
+      - name: Preparar os scripts
+        if: ${{ inputs.blocos != 'nenhum' }}
         run: |
-          case "$BLOCOS" in *[!a-z,]*) echo "blocos invalidos"; exit 1;; esac
-          mkdir -p stage novo relatorios
-          sudo rsync -aAX --exclude=/lost+found mnt/miui/ stage/
           cat > montar_vendor.py <<'PYEOF'
           #!/usr/bin/env python3
           # Monta o vendor "MIUI + blocos do AOSP". Rodar como root, na raiz do trabalho:
@@ -418,15 +414,6 @@ jobs:
           if __name__ == '__main__':
               main()
           PYEOF
-          if [ "$BLOCOS" = "nenhum" ]; then
-            echo "Modo nenhum: vendor MIUI reempacotado sem nenhum bloco do AOSP" | tee relatorios/montagem.txt
-          else
-            sudo python3 montar_vendor.py "$BLOCOS"
-          fi
-
-      - name: Validar a sepolicy com o secilc
-        if: ${{ inputs.blocos != 'nenhum' }}
-        run: |
           cat > validar_sepolicy.py <<'VALEOF'
           #!/usr/bin/env python3
           # Compila o vendor_sepolicy.cil (ja mesclado) junto com a politica do sistema do port.
@@ -531,51 +518,7 @@ jobs:
           salvar('sepolicy.txt')
           sys.exit(0 if ok else 1)
           VALEOF
-          VER=$(tr -d '\n ' < stage/etc/selinux/plat_sepolicy_vers.txt)
-          SE=""; PR=""
-          if [ -d sys-sel/system_ext ]; then SE=sys-sel/system_ext; fi
-          if [ -d sys-sel/product ]; then PR=sys-sel/product; fi
-          sudo python3 validar_sepolicy.py "$VER" sys-sel/system "$SE" "$PR"
-
-      - name: Gerar a imagem e o zip do OrangeFox
-        env:
-          TAMANHO_MB: ${{ inputs.tamanho_mb }}
-        run: |
-          case "$TAMANHO_MB" in *[!0-9]*) echo "tamanho_mb deve ter so numeros"; exit 1;; esac
-          sudo chown -R "$USER" relatorios
-          ORIG=$(stat -c %s w/miui/vendor.img)
-          UUID=$(sudo blkid -s UUID -o value w/miui/vendor.img)
-          USADO=$(sudo du -sb stage | cut -f1)
-          if [ -n "$TAMANHO_MB" ]; then
-            SIZE=$((TAMANHO_MB * 1024 * 1024))
-          else
-            SIZE=$(( (USADO * 125 / 100 + 4194303) / 4194304 * 4194304 ))
-          fi
-          if [ "$SIZE" -lt $((USADO * 105 / 100)) ]; then echo "tamanho pequeno demais para o conteudo"; exit 1; fi
-          echo "imagem original: $ORIG  conteudo novo: $USADO  imagem gerada: $SIZE" | tee -a relatorios/montagem.txt
-          echo "== ext4 ORIGINAL do MIUI ==" | tee -a relatorios/montagem.txt
-          sudo dumpe2fs -h w/miui/vendor.img 2>/dev/null | grep -iE 'features|block size|inode size|volume name' | tee -a relatorios/montagem.txt
-          truncate -s $SIZE novo/vendor.img
-          sudo mke2fs -q -t ext4 -b 4096 -m 0 -L vendor -U "$UUID" \
-            -O ^has_journal,^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit \
-            -E lazy_itable_init=0 -d stage novo/vendor.img
-          sudo e2fsck -fn novo/vendor.img | tee -a relatorios/montagem.txt
-          echo "== ext4 NOVO ==" | tee -a relatorios/montagem.txt
-          sudo dumpe2fs -h novo/vendor.img 2>/dev/null | grep -iE 'features|block count|volume name' | tee -a relatorios/montagem.txt
-          # conferir rotulos SELinux preservados
-          mkdir -p chk && sudo mount -o loop,ro novo/vendor.img chk
-          for f in bin/hw/*light-service* bin/hw/*health-service* bin/hw/*thermal-service* bin/hw/*usb* bin/hw/*power-service*; do
-            if [ -e "chk/$f" ]; then
-              echo "$f $(sudo getfattr -n security.selinux --only-values -h chk/$f 2>/dev/null)" | tee -a relatorios/montagem.txt
-            fi
-          done
-          sudo umount chk
-          # zip flashavel
-          mkdir -p zipdir/META-INF/com/google/android
-          cp novo/vendor.img zipdir/vendor.img
-          echo -n "$SIZE" > zipdir/vendor.size
-          echo "#MAGIC" > zipdir/META-INF/com/google/android/updater-script
-          cat > zipdir/META-INF/com/google/android/update-binary <<'UBEOF'
+          cat > update-binary.sh <<'UBEOF'
           #!/sbin/sh
           OUTFD=/proc/self/fd/$2
           ZIPFILE="$3"
@@ -599,48 +542,153 @@ jobs:
           ui_print "Pronto. Reinicie o sistema."
           exit 0
           UBEOF
-          chmod 755 zipdir/META-INF/com/google/android/update-binary
-          NOME="vendor-miui-aosp-$(echo "${{ inputs.blocos }}" | tr ',' '-').zip"
-          (cd zipdir && zip -r -9 -q "../$NOME" .)
-          ls -lh "$NOME"
-          unzip -tq "$NOME"
-          sha256sum "$NOME" | tee relatorios/zip.sha256
-          echo "ZIPNOME=$NOME" >> "$GITHUB_ENV"
 
-      - name: Publicar relatorio em texto numa branch relatorios-<blocos>
+      - name: Montar um zip para cada conjunto de blocos
+        env:
+          BLOCOS: ${{ inputs.blocos }}
+          TAMANHO_MB: ${{ inputs.tamanho_mb }}
+        run: |
+          case "$BLOCOS" in *[!a-z,[:space:]]*) echo "blocos invalidos"; exit 1;; esac
+          case "$TAMANHO_MB" in *[!0-9]*) echo "tamanho_mb deve ter so numeros"; exit 1;; esac
+          mkdir -p saidas pub
+          ORIG=$(stat -c %s w/miui/vendor.img)
+          UUID=$(sudo blkid -s UUID -o value w/miui/vendor.img)
+          FALHA=0
+          i=0
+          for CONJ in $BLOCOS; do
+            echo "################ conjunto: $CONJ"
+            NOMECJ=$(echo "$CONJ" | tr ',' '-')
+            i=$((i + 1))
+            sudo rm -rf stage novo zipdir chk relatorios
+            mkdir -p stage novo relatorios
+            sudo rsync -aAX --exclude=/lost+found mnt/miui/ stage/
+            if [ "$CONJ" = "nenhum" ]; then
+              echo "Modo nenhum: vendor MIUI reempacotado sem nenhum bloco do AOSP" | tee relatorios/montagem.txt
+            else
+              if ! sudo python3 montar_vendor.py "$CONJ"; then echo "FALHA na montagem de $CONJ"; FALHA=1; continue; fi
+              VER=$(tr -d '\n ' < stage/etc/selinux/plat_sepolicy_vers.txt)
+              SE=""; PR=""
+              if [ -d sys-sel/system_ext ]; then SE=sys-sel/system_ext; fi
+              if [ -d sys-sel/product ]; then PR=sys-sel/product; fi
+              if ! sudo python3 validar_sepolicy.py "$VER" sys-sel/system "$SE" "$PR"; then
+                echo "FALHA: a sepolicy de $CONJ nao compila"; FALHA=1
+                mkdir -p "pub/$NOMECJ"; sudo cp relatorios/*.txt "pub/$NOMECJ/" 2>/dev/null || true
+                continue
+              fi
+            fi
+            sudo chown -R "$USER" relatorios
+            USADO=$(sudo du -sb stage | cut -f1)
+            if [ -n "$TAMANHO_MB" ]; then
+              SIZE=$((TAMANHO_MB * 1024 * 1024))
+            else
+              SIZE=$(( (USADO * 125 / 100 + 4194303) / 4194304 * 4194304 ))
+            fi
+            if [ "$SIZE" -lt $((USADO * 105 / 100)) ]; then echo "tamanho pequeno demais para o conteudo"; FALHA=1; continue; fi
+            echo "imagem original: $ORIG  conteudo novo: $USADO  imagem gerada: $SIZE" | tee -a relatorios/montagem.txt
+            echo "== ext4 ORIGINAL do MIUI ==" | tee -a relatorios/montagem.txt
+            sudo dumpe2fs -h w/miui/vendor.img 2>/dev/null | grep -iE 'features|block size|inode size|volume name' | tee -a relatorios/montagem.txt
+            truncate -s $SIZE novo/vendor.img
+            sudo mke2fs -q -t ext4 -b 4096 -m 0 -L vendor -U "$UUID" \
+              -O ^has_journal,^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit \
+              -E lazy_itable_init=0 -d stage novo/vendor.img
+            sudo e2fsck -fn novo/vendor.img | tee -a relatorios/montagem.txt
+            echo "== ext4 NOVO ==" | tee -a relatorios/montagem.txt
+            sudo dumpe2fs -h novo/vendor.img 2>/dev/null | grep -iE 'features|block count|volume name' | tee -a relatorios/montagem.txt
+            mkdir -p chk && sudo mount -o loop,ro novo/vendor.img chk
+            for f in bin/hw/*light-service* bin/hw/*health-service* bin/hw/*thermal-service* bin/hw/*usb* bin/hw/*power-service*; do
+              if [ -e "chk/$f" ]; then
+                echo "$f $(sudo getfattr -n security.selinux --only-values -h chk/$f 2>/dev/null)" | tee -a relatorios/montagem.txt
+              fi
+            done
+            sudo umount chk
+            mkdir -p zipdir/META-INF/com/google/android
+            cp novo/vendor.img zipdir/vendor.img
+            echo -n "$SIZE" > zipdir/vendor.size
+            echo "#MAGIC" > zipdir/META-INF/com/google/android/updater-script
+            cp update-binary.sh zipdir/META-INF/com/google/android/update-binary
+            chmod 755 zipdir/META-INF/com/google/android/update-binary
+            NOME="vendor-miui-aosp-$NOMECJ.zip"
+            (cd zipdir && zip -r -9 -q "../$NOME" .)
+            unzip -tq "$NOME"
+            sha256sum "$NOME" | tee relatorios/zip.sha256
+            mkdir -p "saidas/$i" "pub/$NOMECJ"
+            mv "$NOME" "saidas/$i/"
+            cp relatorios/*.txt relatorios/*.sha256 "saidas/$i/" 2>/dev/null || true
+            cp relatorios/*.txt relatorios/*.sha256 "pub/$NOMECJ/" 2>/dev/null || true
+            echo "ART$i=vendor-$NOMECJ" >> "$GITHUB_ENV"
+          done
+          exit $FALHA
+
+      - name: Publicar relatorios (so texto) na branch relatorios-vendor
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          BLOCOS: ${{ inputs.blocos }}
         run: |
-          BR="relatorios-$(echo "$BLOCOS" | tr ',' '-')"
-          mkdir -p /tmp/rel
-          cp relatorios/*.txt relatorios/*.sha256 /tmp/rel/ 2>/dev/null || true
+          if [ ! -d pub ]; then exit 0; fi
           git config --global user.email "actions@github.com"
           git config --global user.name "github-actions"
           git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo-rel
           cd repo-rel
-          git checkout -q --orphan "$BR"
+          git checkout -q --orphan relatorios-vendor
           git rm -rq --cached . || true
           find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-          cp /tmp/rel/* .
+          cp -r ../pub/. .
           git add -A
-          git commit -q -m "relatorio da montagem do vendor"
-          git push -q -f origin "$BR"
+          git commit -q -m "relatorios das montagens do vendor"
+          git push -q -f origin relatorios-vendor
 
       - name: Desmontar
         if: always()
         run: |
           sudo umount chk 2>/dev/null || true
+          sudo umount smnt 2>/dev/null || true
           sudo umount mnt/aosp 2>/dev/null || true
           sudo umount mnt/miui 2>/dev/null || true
 
-      - name: Enviar resultado
-        if: always()
+      - name: Enviar zip 1
+        if: ${{ always() && hashFiles('saidas/1/*.zip') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: vendor-montado
-          path: |
-            vendor-miui-aosp-*.zip
-            relatorios/
+          name: ${{ env.ART1 }}
+          path: saidas/1/
+          compression-level: 0
+
+      - name: Enviar zip 2
+        if: ${{ always() && hashFiles('saidas/2/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART2 }}
+          path: saidas/2/
+          compression-level: 0
+
+      - name: Enviar zip 3
+        if: ${{ always() && hashFiles('saidas/3/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART3 }}
+          path: saidas/3/
+          compression-level: 0
+
+      - name: Enviar zip 4
+        if: ${{ always() && hashFiles('saidas/4/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART4 }}
+          path: saidas/4/
+          compression-level: 0
+
+      - name: Enviar zip 5
+        if: ${{ always() && hashFiles('saidas/5/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART5 }}
+          path: saidas/5/
+          compression-level: 0
+
+      - name: Enviar zip 6
+        if: ${{ always() && hashFiles('saidas/6/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART6 }}
+          path: saidas/6/
           compression-level: 0
