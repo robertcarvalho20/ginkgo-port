@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       blocos:
-        description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power)"
+        description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power) ou nenhum"
         required: true
         default: "lights,health"
       tamanho_mb:
@@ -379,7 +379,11 @@ jobs:
           if __name__ == '__main__':
               main()
           PYEOF
-          sudo python3 montar_vendor.py "$BLOCOS"
+          if [ "$BLOCOS" = "nenhum" ]; then
+            echo "Modo nenhum: vendor MIUI reempacotado sem nenhum bloco do AOSP" | tee relatorios/montagem.txt
+          else
+            sudo python3 montar_vendor.py "$BLOCOS"
+          fi
 
       - name: Gerar a imagem e o zip do OrangeFox
         env:
@@ -397,11 +401,14 @@ jobs:
           fi
           if [ "$SIZE" -lt $((USADO * 105 / 100)) ]; then echo "tamanho pequeno demais para o conteudo"; exit 1; fi
           echo "imagem original: $ORIG  conteudo novo: $USADO  imagem gerada: $SIZE" | tee -a relatorios/montagem.txt
+          echo "== ext4 ORIGINAL do MIUI ==" | tee -a relatorios/montagem.txt
+          sudo dumpe2fs -h w/miui/vendor.img 2>/dev/null | grep -iE 'features|block size|inode size|volume name' | tee -a relatorios/montagem.txt
           truncate -s $SIZE novo/vendor.img
           sudo mke2fs -q -t ext4 -b 4096 -m 0 -L vendor -U "$UUID" \
-            -O ^has_journal,^orphan_file,^metadata_csum_seed \
+            -O ^has_journal,^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit \
             -E lazy_itable_init=0 -d stage novo/vendor.img
           sudo e2fsck -fn novo/vendor.img | tee -a relatorios/montagem.txt
+          echo "== ext4 NOVO ==" | tee -a relatorios/montagem.txt
           sudo dumpe2fs -h novo/vendor.img 2>/dev/null | grep -iE 'features|block count|volume name' | tee -a relatorios/montagem.txt
           # conferir rotulos SELinux preservados
           mkdir -p chk && sudo mount -o loop,ro novo/vendor.img chk
@@ -444,6 +451,8 @@ jobs:
           NOME="vendor-miui-aosp-$(echo "${{ inputs.blocos }}" | tr ',' '-').zip"
           (cd zipdir && zip -r -9 -q "../$NOME" .)
           ls -lh "$NOME"
+          unzip -tq "$NOME"
+          sha256sum "$NOME" | tee relatorios/zip.sha256
           echo "ZIPNOME=$NOME" >> "$GITHUB_ENV"
 
       - name: Desmontar
