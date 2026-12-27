@@ -31,6 +31,13 @@ jobs:
           pip install -U gdown
           curl -sL https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py -o sdat2img.py
 
+      - name: Restaurar o cache das ROMs (evita baixar do Drive de novo)
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: rom-cache-v1
+
       - name: Extrair os dois vendors
         env:
           ID_AOSP: ${{ secrets.ROM_AOSP_ID }}
@@ -40,14 +47,20 @@ jobs:
           mkdir -p w mnt relatorios
           extrair() {
             n=$1; id=$2
-            gdown "https://drive.google.com/uc?id=$id" -O rom-$n.zip
-            mkdir -p w/$n mnt/$n
-            MEMBROS="vendor.new.dat.br vendor.transfer.list"
-            if [ "$n" = "miui" ] && [ "$BLOCOS" != "nenhum" ]; then
-              MEMBROS="$MEMBROS system.new.dat.br system.transfer.list"
+            mkdir -p w/$n mnt/$n cache/$n
+            if [ -f cache/$n/vendor.new.dat.br ] && [ -d cache/sys-sel ]; then
+              echo "usando o cache de $n (sem baixar do Drive)"
+              cp cache/$n/vendor.new.dat.br cache/$n/vendor.transfer.list w/$n/
+            else
+              gdown "https://drive.google.com/uc?id=$id" -O rom-$n.zip
+              MEMBROS="vendor.new.dat.br vendor.transfer.list"
+              if [ "$n" = "miui" ] && [ "$BLOCOS" != "nenhum" ]; then
+                MEMBROS="$MEMBROS system.new.dat.br system.transfer.list"
+              fi
+              unzip -o rom-$n.zip $MEMBROS -d w/$n
+              rm -f rom-$n.zip
+              cp w/$n/vendor.new.dat.br w/$n/vendor.transfer.list cache/$n/
             fi
-            unzip -o rom-$n.zip $MEMBROS -d w/$n
-            rm -f rom-$n.zip
             brotli -d w/$n/vendor.new.dat.br -o w/$n/vendor.new.dat
             rm -f w/$n/vendor.new.dat.br
             python3 sdat2img.py w/$n/vendor.transfer.list w/$n/vendor.new.dat w/$n/vendor.img
@@ -61,6 +74,11 @@ jobs:
       - name: Obter a politica SELinux do sistema do port
         if: ${{ inputs.blocos != 'nenhum' }}
         run: |
+          if [ -d cache/sys-sel ]; then
+            echo "usando a politica do sistema guardada no cache"
+            cp -r cache/sys-sel sys-sel
+            exit 0
+          fi
           cd w/miui
           brotli -d system.new.dat.br -o system.new.dat
           rm -f system.new.dat.br
@@ -88,6 +106,15 @@ jobs:
           rm -f w/miui/system.img
           ls sys-sel
           ls sys-sel/system | head -30
+          mkdir -p cache
+          cp -r sys-sel cache/sys-sel
+
+      - name: Guardar o cache das ROMs
+        if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && inputs.blocos != 'nenhum' }}
+        uses: actions/cache/save@v4
+        with:
+          path: cache
+          key: rom-cache-v1
 
       - name: Preparar os scripts
         if: ${{ inputs.blocos != 'nenhum' }}
