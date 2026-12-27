@@ -607,24 +607,26 @@ jobs:
           sha256sum "$NOME" | tee relatorios/zip.sha256
           echo "ZIPNOME=$NOME" >> "$GITHUB_ENV"
 
-      - name: Publicar relatorio em texto na branch relatorios-vendor
+      - name: Publicar relatorio em texto numa branch relatorios-<blocos>
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BLOCOS: ${{ inputs.blocos }}
         run: |
+          BR="relatorios-$(echo "$BLOCOS" | tr ',' '-')"
           mkdir -p /tmp/rel
           cp relatorios/*.txt relatorios/*.sha256 /tmp/rel/ 2>/dev/null || true
           git config --global user.email "actions@github.com"
           git config --global user.name "github-actions"
           git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo-rel
           cd repo-rel
-          git checkout -q --orphan relatorios-vendor
+          git checkout -q --orphan "$BR"
           git rm -rq --cached . || true
           find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp /tmp/rel/* .
           git add -A
           git commit -q -m "relatorio da montagem do vendor"
-          git push -q -f origin relatorios-vendor
+          git push -q -f origin "$BR"
 
       - name: Desmontar
         if: always()
