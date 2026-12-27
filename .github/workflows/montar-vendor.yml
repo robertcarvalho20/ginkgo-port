@@ -455,9 +455,29 @@ jobs:
                       a.append(f)
               return a + ['-o', '/tmp/pol.bin', '-f', '/dev/null']
 
+          ignorados = []
           def compilar(vcil):
-              r = subprocess.run(args(vcil), capture_output=True, text=True)
-              return r.returncode, (r.stdout or '') + (r.stderr or '')
+              # o secilc do runner pode ser mais antigo que o sistema do port: se ele nao conhece um
+              # "policycap" novo, tira essa linha da COPIA da politica do sistema (so para validar) e repete
+              for _ in range(12):
+                  r = subprocess.run(args(vcil), capture_output=True, text=True)
+                  out = (r.stdout or '') + (r.stderr or '')
+                  m = re.search(r'Invalid policycap \((\w+)\) at (\S+?):(\d+)', out)
+                  if r.returncode == 0 or not m:
+                      return r.returncode, out
+                  cap, path, n = m.group(1), m.group(2), int(m.group(3))
+                  try:
+                      ls = open(path, errors='ignore').read().split('\n')
+                      if 0 < n <= len(ls) and ('policycap ' + cap) in ls[n - 1]:
+                          del ls[n - 1]
+                          open(path, 'w').write('\n'.join(ls))
+                          if cap not in ignorados:
+                              ignorados.append(cap)
+                          continue
+                  except Exception:
+                      pass
+                  return r.returncode, out
+              return r.returncode, out
 
           def salvar(relpath):
               open('relatorios/' + relpath, 'w').write('\n'.join(rep) + '\n')
@@ -468,6 +488,9 @@ jobs:
           log('compila: ' + ('SIM' if rc0 == 0 else 'NAO'))
           if rc0 != 0:
               log('\n'.join(l[:200] for l in log0.strip().split('\n')[:12]))
+
+          if ignorados:
+              log('policycaps novos que o secilc do runner nao conhece (ignorados so na validacao): ' + ', '.join(ignorados))
 
           # 1) mesclado: remove o que impede de compilar
           lines = open(CIL, errors='ignore').read().split('\n')
