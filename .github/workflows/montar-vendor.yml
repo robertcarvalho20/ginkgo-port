@@ -6,7 +6,7 @@ on:
       blocos:
         description: "Blocos do AOSP, separados por virgula (lights, health, thermal, usb, power) ou nenhum"
         required: true
-        default: "lights,health"
+        default: "lights,health,thermal,usb,power"
       tamanho_mb:
         description: "Tamanho da imagem em MB (deixe vazio para calcular sozinho: conteudo + 25%)"
         required: false
@@ -27,7 +27,7 @@ jobs:
       - name: Instalar ferramentas
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq brotli erofs-utils e2fsprogs rsync binutils zip attr
+          sudo apt-get install -y -qq brotli erofs-utils e2fsprogs rsync binutils zip attr secilc
           pip install -U gdown
           curl -sL https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py -o sdat2img.py
 
@@ -35,13 +35,18 @@ jobs:
         env:
           ID_AOSP: ${{ secrets.ROM_AOSP_ID }}
           ID_MIUI: ${{ secrets.ROM_MIUI_ID }}
+          BLOCOS: ${{ inputs.blocos }}
         run: |
           mkdir -p w mnt relatorios
           extrair() {
             n=$1; id=$2
             gdown "https://drive.google.com/uc?id=$id" -O rom-$n.zip
             mkdir -p w/$n mnt/$n
-            unzip -o rom-$n.zip vendor.new.dat.br vendor.transfer.list -d w/$n
+            MEMBROS="vendor.new.dat.br vendor.transfer.list"
+            if [ "$n" = "miui" ] && [ "$BLOCOS" != "nenhum" ]; then
+              MEMBROS="$MEMBROS system.new.dat.br system.transfer.list"
+            fi
+            unzip -o rom-$n.zip $MEMBROS -d w/$n
             rm -f rom-$n.zip
             brotli -d w/$n/vendor.new.dat.br -o w/$n/vendor.new.dat
             rm -f w/$n/vendor.new.dat.br
@@ -52,6 +57,37 @@ jobs:
           }
           extrair aosp "$ID_AOSP"
           extrair miui "$ID_MIUI"
+
+      - name: Obter a politica SELinux do sistema do port
+        if: ${{ inputs.blocos != 'nenhum' }}
+        run: |
+          cd w/miui
+          brotli -d system.new.dat.br -o system.new.dat
+          rm -f system.new.dat.br
+          python3 ../../sdat2img.py system.transfer.list system.new.dat system.img
+          rm -f system.new.dat
+          file system.img
+          cd ../..
+          df -h / | tail -1
+          mkdir -p smnt sys-sel
+          if file w/miui/system.img | grep -qi erofs; then
+            sudo mount -t erofs -o loop,ro w/miui/system.img smnt || sudo fsck.erofs --extract=smnt w/miui/system.img
+          else
+            sudo mount -o loop,ro w/miui/system.img smnt
+          fi
+          P=$(sudo find smnt -maxdepth 5 -name plat_sepolicy.cil | head -1)
+          echo "plat_sepolicy.cil em: $P"
+          if [ -z "$P" ]; then echo "ERRO: nao achei a politica do sistema"; exit 1; fi
+          sudo cp -r "$(dirname "$P")" sys-sel/system
+          SE=$(sudo find smnt -maxdepth 6 -name system_ext_sepolicy.cil | head -1)
+          PR=$(sudo find smnt -maxdepth 6 -name product_sepolicy.cil | head -1)
+          if [ -n "$SE" ]; then sudo cp -r "$(dirname "$SE")" sys-sel/system_ext; fi
+          if [ -n "$PR" ]; then sudo cp -r "$(dirname "$PR")" sys-sel/product; fi
+          sudo chown -R "$USER" sys-sel
+          sudo umount smnt 2>/dev/null || true
+          rm -f w/miui/system.img
+          ls sys-sel
+          ls sys-sel/system | head -30
 
       - name: Montar o vendor novo
         env:
@@ -387,6 +423,96 @@ jobs:
           else
             sudo python3 montar_vendor.py "$BLOCOS"
           fi
+
+      - name: Validar a sepolicy com o secilc
+        if: ${{ inputs.blocos != 'nenhum' }}
+        run: |
+          cat > validar_sepolicy.py <<'VALEOF'
+          #!/usr/bin/env python3
+          # Compila o vendor_sepolicy.cil (ja mesclado) junto com a politica do sistema do port.
+          # Remove sozinho: (1) linhas de genfscon em conflito; (2) regras que NOS adicionamos e que nao compilam.
+          # Uso: validar_sepolicy.py VER SYS SE PR   (SE e PR podem ser vazios: "")
+          import os, re, subprocess, sys
+
+          VER, SYS, SE, PR = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          SEL = 'stage/etc/selinux'
+          CIL = SEL + '/vendor_sepolicy.cil'
+          ORIG = 'mnt/miui/etc/selinux/vendor_sepolicy.cil'
+          TMP = '/tmp/vendor_fixed.cil'
+          rep = []
+          def log(s):
+              print(s); rep.append(s)
+
+          def args(vcil):
+              a = ['secilc', '-m', '-M', 'true', '-G', '-N', '-c', '30', SYS + '/plat_sepolicy.cil']
+              for f in [SYS + '/mapping/%s.cil' % VER, SYS + '/mapping/%s.compat.cil' % VER,
+                        SE and SE + '/system_ext_sepolicy.cil', SE and SE + '/mapping/%s.cil' % VER,
+                        SE and SE + '/mapping/%s.compat.cil' % VER,
+                        PR and PR + '/product_sepolicy.cil', PR and PR + '/mapping/%s.cil' % VER,
+                        PR and PR + '/mapping/%s.compat.cil' % VER,
+                        SEL + '/plat_pub_versioned.cil', vcil, SEL + '/odm_sepolicy.cil']:
+                  if f and os.path.isfile(f):
+                      a.append(f)
+              return a + ['-o', '/tmp/pol.bin', '-f', '/dev/null']
+
+          def compilar(vcil):
+              r = subprocess.run(args(vcil), capture_output=True, text=True)
+              return r.returncode, (r.stdout or '') + (r.stderr or '')
+
+          def salvar(relpath):
+              open('relatorios/' + relpath, 'w').write('\n'.join(rep) + '\n')
+
+          # 0) a politica ORIGINAL do MIUI compila sozinha com o sistema do port?
+          rc0, log0 = compilar(ORIG)
+          log('== base: vendor_sepolicy.cil ORIGINAL do MIUI ==')
+          log('compila: ' + ('SIM' if rc0 == 0 else 'NAO'))
+          if rc0 != 0:
+              log('\n'.join(l[:200] for l in log0.strip().split('\n')[:12]))
+
+          # 1) mesclado: remove o que impede de compilar
+          lines = open(CIL, errors='ignore').read().split('\n')
+          removidas = []
+          ok = False
+          log('\n== politica MESCLADA ==')
+          for rodada in range(1, 31):
+              marker = next((i for i, l in enumerate(lines) if l.startswith('; ---- adicionado do vendor AOSP')), None)
+              open(TMP, 'w').write('\n'.join(lines))
+              rc, out = compilar(TMP)
+              if rc == 0:
+                  log('rodada %d: COMPILOU' % rodada); ok = True; break
+              nums = sorted(set(int(n) for n in re.findall(r'vendor_fixed\.cil:(\d+)', out)))
+              rem = []
+              for n in nums:
+                  if not (0 < n <= len(lines)):
+                      continue
+                  l = lines[n - 1]
+                  if l.startswith('(genfscon') or (marker is not None and n - 1 > marker):
+                      rem.append(n)
+              log('rodada %d: FALHOU (%d linhas citadas, %d removiveis)' % (rodada, len(nums), len(rem)))
+              if not rem:
+                  log('nao ha o que remover automaticamente. fim do log do secilc:')
+                  log('\n'.join(l[:220] for l in out.strip().split('\n')[-25:]))
+                  break
+              for n in sorted(rem, reverse=True):
+                  tipo = 'genfscon' if lines[n - 1].startswith('(genfscon') else 'regra adicionada do AOSP'
+                  removidas.append((tipo, lines[n - 1]))
+                  del lines[n - 1]
+
+          log('\nlinhas removidas: %d' % len(removidas))
+          for tipo, l in removidas:
+              log('  [%s] %s' % (tipo, l[:170]))
+
+          if ok:
+              open(CIL, 'w').write('\n'.join(lines))
+              log('\nvendor_sepolicy.cil final gravado em ' + CIL)
+          salvar('sepolicy.txt')
+          sys.exit(0 if ok else 1)
+          VALEOF
+          VER=$(tr -d '\n ' < stage/etc/selinux/plat_sepolicy_vers.txt)
+          SE=""; PR=""
+          if [ -d sys-sel/system_ext ]; then SE=sys-sel/system_ext; fi
+          if [ -d sys-sel/product ]; then PR=sys-sel/product; fi
+          sudo python3 validar_sepolicy.py "$VER" sys-sel/system "$SE" "$PR"
 
       - name: Gerar a imagem e o zip do OrangeFox
         env:
