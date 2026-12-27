@@ -1,0 +1,10 @@
+== base: vendor_sepolicy.cil ORIGINAL do MIUI ==
+compila: SIM
+policycaps novos que o secilc do runner nao conhece (ignorados so na validacao): functionfs_seclabel
+
+== politica MESCLADA ==
+rodada 1: COMPILOU
+
+linhas removidas: 0
+
+vendor_sepolicy.cil final gravado em stage/etc/selinux/vendor_sepolicy.cil

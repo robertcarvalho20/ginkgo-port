@@ -1,0 +1,47 @@
+Blocos: lights
+plat_sepolicy_vers: AOSP=202604 MIUI=30.0
+removido (MIUI): bin/hw/android.hardware.lights-service.qti
+removido (MIUI): etc/init/android.hardware.lights-qti.rc
+removido (MIUI): etc/vintf/manifest/android.hardware.lights-qti.xml
+adicionado: bin/hw/android.hardware.light-service.lineage
+adicionado: etc/init/android.hardware.light-service.lineage.rc
+adicionado: etc/vintf/manifest/android.hardware.light-service.lineage.xml
+adicionado: lib64/android.hardware.light-V2-ndk.so
+PLATAFORMA (nao copiada, o binario vai usar a do sistema): lib64/libbase.so
+PLATAFORMA (nao copiada, o binario vai usar a do sistema): lib64/libc++.so
+rotulo bin/hw/android.hardware.light-service.lineage -> u:object_r:hal_light_default_exec:s0
+tipos de propriedade ligados aos .rc: (nenhum)
+sepolicy: 4 regras novas, 0 atributos mesclados, 1 regras puladas (tipo ausente no MIUI)
+vendor_file_contexts: +1 linhas
+removido: etc/selinux/precompiled_sepolicy.system_ext_sepolicy_and_mapping.sha256
+removido: etc/selinux/precompiled_sepolicy
+removido: etc/selinux/precompiled_sepolicy.product_sepolicy_and_mapping.sha256
+removido: etc/selinux/precompiled_sepolicy.plat_sepolicy_and_mapping.sha256
+
+== REGRAS PULADAS (tokens ausentes no MIUI) ==
+(allow hal_light_default vendor_light_prop (file (read getattr map open)))
+   faltando: vendor_light_prop
+
+== REGRAS ADICIONADAS ==
+(allow hal_light_default sysfs_leds_30_0 (file (ioctl read write getattr lock append map open watch watch_reads)))
+(allow hal_light_default sysfs_leds_30_0 (dir (ioctl read getattr lock open watch watch_reads search)))
+(allow hal_light_default sysfs_leds_30_0 (file (ioctl read getattr lock map open watch watch_reads)))
+(allow hal_light_default sysfs_leds_30_0 (lnk_file (ioctl read getattr lock map open watch watch_reads)))
+imagem original: 2140610560  conteudo novo: 750778954  imagem gerada: 939524096
+== ext4 ORIGINAL do MIUI ==
+Filesystem volume name:   vendor
+Filesystem features:      has_journal ext_attr resize_inode filetype extent sparse_super large_file uninit_bg
+Block size:               4096
+Inode size:               256
+Journal features:         (none)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+vendor: 3831/57344 files (0.9% non-contiguous), 179675/229376 blocks
+== ext4 NOVO ==
+Filesystem volume name:   vendor
+Filesystem features:      ext_attr resize_inode dir_index filetype extent flex_bg sparse_super large_file huge_file dir_nlink extra_isize
+Block count:              229376
+Reserved block count:     0
