@@ -70,6 +70,13 @@ jobs:
           }
           extrair aosp "$ID_AOSP"
           extrair miui "$ID_MIUI"
+          VA=$(tr -d '\n ' < mnt/aosp/etc/selinux/plat_sepolicy_vers.txt)
+          VM=$(tr -d '\n ' < mnt/miui/etc/selinux/plat_sepolicy_vers.txt)
+          echo "versao da sepolicy: aosp=$VA miui=$VM"
+          if [ "$VA" = "$VM" ] || [ "$VM" != "30.0" ]; then
+            echo "ERRO: os IDs dos secrets parecem trocados (o MIUI deve ser 30.0 e o AOSP outra versao)"
+            exit 1
+          fi
 
       - name: Obter a politica SELinux do sistema do port
         if: ${{ inputs.blocos != 'nenhum' }}
